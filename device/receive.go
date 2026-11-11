@@ -96,7 +96,6 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 		bufDirty    bool
 		err         error
 		count       int
-		deathSpiral int
 		elemsByPeer = make(map[*Peer]*QueueInboundElementsContainer, maxBatchSize)
 	)
 
@@ -116,17 +115,8 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 				return
 			}
 			device.log.Verbosef("Failed to receive %s packet: %v", recvName, err)
-			if neterr, ok := err.(net.Error); ok && !neterr.Temporary() {
-				return
-			}
-			if deathSpiral < 10 {
-				deathSpiral++
-				time.Sleep(time.Second / 3)
-				continue
-			}
-			return
+			continue // Pacing is the Bind's responsibility; see [conn.ReceiveFunc].
 		}
-		deathSpiral = 0
 
 		// handle each packet in the batch
 		for _, meta := range packets[:count] {
@@ -137,7 +127,7 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 			// check size of packet
 
 			packet := meta.Bytes(buf.slab)
-			msgType := binary.LittleEndian.Uint32(packet[:4])
+			msgType, _ := parseTypeField(packet)
 
 			switch msgType {
 
@@ -190,12 +180,12 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 			// otherwise it is a fixed size & handshake related packet
 
 			case MessageInitiationType:
-				if len(packet) != MessageInitiationSize {
+				if len(packet) != MessageInitiationSize && len(packet) != MessageHybridInitiationSize {
 					continue
 				}
 
 			case MessageResponseType:
-				if len(packet) != MessageResponseSize {
+				if len(packet) != MessageResponseSize && len(packet) != MessageHybridResponseSize {
 					continue
 				}
 
@@ -367,7 +357,7 @@ func (device *Device) RoutineHandshake(id int) {
 			device.log.Verbosef("%v - Received handshake initiation", peer)
 			peer.rxBytes.Add(uint64(len(elem.packet)))
 
-			peer.SendHandshakeResponse()
+			peer.SendHandshakeResponse(msg.IsRetry)
 
 		case MessageResponseType:
 
@@ -382,9 +372,12 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// consume response
 
-			peer := device.ConsumeMessageResponse(&msg)
+			peer, duplicate := device.ConsumeMessageResponse(&msg)
 			if peer == nil {
-				device.log.Verbosef("Received invalid response message from %s", elem.packetMeta.Endpoint.DstToString())
+				// TODO(illotum): is there value in a counter here?
+				if !duplicate {
+					device.log.Verbosef("Received invalid response message from %s", elem.packetMeta.Endpoint.DstToString())
+				}
 				goto skip
 			}
 
@@ -405,7 +398,11 @@ func (device *Device) RoutineHandshake(id int) {
 				goto skip
 			}
 
-			device.config.metrics.HandshakeInitiatorCompleted.Add(1)
+			if msg.HasKEM {
+				device.config.metrics.HandshakeHybridInitiatorCompleted.Add(1)
+			} else {
+				device.config.metrics.HandshakeInitiatorCompleted.Add(1)
+			}
 			peer.timersSessionDerived()
 			peer.timersHandshakeComplete()
 			peer.SendPriorityMessage()
@@ -473,10 +470,14 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 
 		validTailPacket = i
 		if peer.ReceivedWithKeypair(elem.keypair) {
-			peer.device.config.metrics.HandshakeResponderCompleted.Add(1)
+			if elem.keypair.isHybrid {
+				peer.device.config.metrics.HandshakeHybridResponderCompleted.Add(1)
+			} else {
+				peer.device.config.metrics.HandshakeResponderCompleted.Add(1)
+			}
 			peer.timersHandshakeComplete()
 			peer.SendPriorityMessage()
-			peer.SendStagedPackets()
+			peer.SendStagedPackets(0)
 		}
 		if ep, ok := elem.packetMeta.Endpoint.(conn.PeerAwareEndpoint); ok {
 			ep.FromPeer(peer.handshake.remoteStatic)

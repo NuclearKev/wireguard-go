@@ -89,8 +89,11 @@ type Peer struct {
 	queue struct {
 		// nonceMu serializes nonce stamping during the outbound enqueue in
 		// [Peer.SendStagedPackets] and [Peer.SendPriorityMessage].
-		nonceMu  sync.Mutex
-		staged   chan *QueueOutboundElementsContainer // staged packets before a handshake is available
+		nonceMu sync.Mutex
+		// staged holds packets awaiting symmetric session establishment. staged
+		// queue operations must be accounted against [Device.queue.stagedCount]
+		// when a global staged queue limit is in effect.
+		staged   chan *QueueOutboundElementsContainer
 		outbound chan *QueueOutboundElementsContainer // sequential ordering of udp transmission
 		inbound  chan *QueueInboundElementsContainer  // sequential ordering of tun writing
 	}
@@ -176,6 +179,7 @@ func (device *Device) newPeer(pk NoisePublicKey, conf *NewPeerConfig, deleteOnId
 	handshake.remoteStatic = pk
 	if conf != nil {
 		handshake.presharedKey = conf.PresharedKey
+		handshake.hybridHandshake = conf.Hybrid
 	}
 	handshake.mutex.Unlock()
 
@@ -228,6 +232,14 @@ func (p *Peer) SetPresharedKey(psk NoisePresharedKey) {
 	p.handshake.mutex.Lock()
 	defer p.handshake.mutex.Unlock()
 	p.handshake.presharedKey = psk
+}
+
+// SetHybridHandshake sets whether this peer should use hybrid post-quantum handshakes.
+// Both peers must use the same setting for communication to be possible.
+func (p *Peer) SetHybridHandshake(hybrid bool) {
+	p.handshake.mutex.Lock()
+	defer p.handshake.mutex.Unlock()
+	p.handshake.hybridHandshake = hybrid
 }
 
 // SendBuffers sends buffers to peer. WireGuard packet data in each element of
@@ -372,7 +384,7 @@ func (peer *Peer) ZeroAndFlushAll() {
 	handshake.Clear()
 	handshake.mutex.Unlock()
 
-	peer.FlushStagedPackets()
+	peer.FlushStagedPackets(0)
 
 	peer.sessionState.Lock()
 	peer.sessionState.sessionExpires = time.Time{}
