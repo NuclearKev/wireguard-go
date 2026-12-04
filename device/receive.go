@@ -354,7 +354,16 @@ func (device *Device) RoutineHandshake(id int) {
 			peer.timersAnyAuthenticatedPacketTraversal()
 			peer.timersAnyAuthenticatedPacketReceived()
 
-			device.log.Verbosef("%v - Received handshake initiation", peer)
+			handshakeType := ""
+			if msg.HasKEM {
+				if msg.IsRetry {
+					handshakeType = " (hybrid, retry)"
+				} else {
+					handshakeType = " (hybrid)"
+				}
+			}
+			device.log.Verbosef("%v - Received handshake initiation%s", peer, handshakeType)
+
 			peer.rxBytes.Add(uint64(len(elem.packet)))
 
 			peer.SendHandshakeResponse(msg.IsRetry)
@@ -381,7 +390,16 @@ func (device *Device) RoutineHandshake(id int) {
 				goto skip
 			}
 
-			device.log.Verbosef("%v - Received handshake response", peer)
+			handshakeType := ""
+			if msg.HasKEM {
+				if msg.IsRetry {
+					handshakeType = " (hybrid, retry)"
+				} else {
+					handshakeType = " (hybrid)"
+				}
+			}
+			device.log.Verbosef("%v - Received handshake response%s", peer, handshakeType)
+
 			peer.rxBytes.Add(uint64(len(elem.packet)))
 
 			// update timers
@@ -403,7 +421,7 @@ func (device *Device) RoutineHandshake(id int) {
 			} else {
 				device.config.metrics.HandshakeInitiatorCompleted.Add(1)
 			}
-			peer.timersSessionDerived()
+			peer.timersSessionDerived(msg.HasKEM)
 			peer.timersHandshakeComplete()
 			peer.SendPriorityMessage()
 			peer.SendKeepalive()
@@ -513,7 +531,7 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 				continue
 			}
 			field := elem.packet[IPv6offsetPayloadLength : IPv6offsetPayloadLength+2]
-			length := binary.BigEndian.Uint16(field)
+			length := uint32(binary.BigEndian.Uint16(field))
 			length += ipv6.HeaderLen
 			if int(length) > len(elem.packet) {
 				continue
